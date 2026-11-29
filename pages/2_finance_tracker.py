@@ -10,7 +10,54 @@ from streamlit_gsheets import GSheetsConnection
 # Establish connection once for the entire app
 conn = st.connection("gsheets", type=GSheetsConnection)
 
-# --- 2. THE SPENDING PAGE MODULE ---
+# --- 2. SPENDING NOTES (reimbursements etc. kept out of the expense table) ---
+NOTES_SHEET = "spending_notes"
+
+def show_notes_tab():
+    st.subheader("Spending Notes")
+    st.caption("Things to remember that don't belong in the expense table, e.g. amounts you'll get reimbursed for.")
+
+    try:
+        notes_df = conn.read(worksheet=NOTES_SHEET, ttl="1m")
+    except Exception as e:
+        # Never write when the read failed, or we'd overwrite existing notes with an empty list
+        st.error(
+            f"Couldn't load the '{NOTES_SHEET}' tab from Google Sheets. "
+            f"Make sure it exists with 'date' and 'note' as the headers in row 1. ({e})"
+        )
+        return
+
+    notes_df = notes_df.dropna(how="all") if notes_df is not None else pd.DataFrame()
+    for col in ["date", "note"]:
+        if col not in notes_df.columns:
+            notes_df[col] = ""
+    notes_df = notes_df[["date", "note"]].fillna("").reset_index(drop=True)
+
+    with st.form("notes_form", clear_on_submit=True):
+        note_in = st.text_input("New note", placeholder="e.g., ₹450 cab to airport, office will reimburse")
+        if st.form_submit_button("Add") and note_in.strip():
+            new_row = pd.DataFrame([{"date": str(datetime.now().date()), "note": note_in.strip()}])
+            conn.update(worksheet=NOTES_SHEET, data=pd.concat([notes_df, new_row], ignore_index=True))
+            st.cache_data.clear()
+            st.rerun()
+
+    if notes_df.empty:
+        st.info("No notes yet.")
+        return
+
+    # Newest first; each note has its own delete button
+    for idx in reversed(notes_df.index):
+        row = notes_df.loc[idx]
+        parsed = pd.to_datetime(row["date"], errors="coerce")
+        date_label = parsed.strftime("%d %b") if pd.notna(parsed) else str(row["date"])
+        n_col1, n_col2 = st.columns([11, 1])
+        n_col1.markdown(f"- **{date_label}:** {row['note']}" if date_label else f"- {row['note']}")
+        if n_col2.button("✕", key=f"del_note_{idx}", help="Delete note"):
+            conn.update(worksheet=NOTES_SHEET, data=notes_df.drop(idx).reset_index(drop=True))
+            st.cache_data.clear()
+            st.rerun()
+
+# --- 3. THE SPENDING PAGE MODULE ---
 def show_spending_page():
     st.title("2026 spending")
     
@@ -77,62 +124,68 @@ def show_spending_page():
                 st.sidebar.success("Cloud Sync Successful!")
                 st.rerun()
 
+    tab_dash, tab_notes = st.tabs(["Dashboard", "Notes"])
+
+    with tab_notes:
+        show_notes_tab()
+
     # Dashboard Logic
     # --- UPDATED MONTHLY FILTER LOGIC ---
-    if not df_all.empty:
-        # 1. Convert Date column to datetime objects
-        df_all['Date'] = pd.to_datetime(df_all['Date'])
+    with tab_dash:
+        if not df_all.empty:
+            # 1. Convert Date column to datetime objects
+            df_all['Date'] = pd.to_datetime(df_all['Date'])
         
-        # 2. Extract unique Month-Year strings for the dropdown
-        df_all['Month_Year'] = df_all['Date'].dt.strftime('%B %Y')
-        available_months = df_all.sort_values('Date', ascending=False)['Month_Year'].unique().tolist()
+            # 2. Extract unique Month-Year strings for the dropdown
+            df_all['Month_Year'] = df_all['Date'].dt.strftime('%B %Y')
+            available_months = df_all.sort_values('Date', ascending=False)['Month_Year'].unique().tolist()
         
-        st.sidebar.markdown("---")
-        selected_month = st.sidebar.selectbox("📅 Select Month to View", available_months)
+            st.sidebar.markdown("---")
+            selected_month = st.sidebar.selectbox("📅 Select Month to View", available_months)
         
-        df_filtered = df_all[df_all['Month_Year'] == selected_month]
-        df_personal = df_filtered[df_filtered['Category'] != 'sponsored']
+            df_filtered = df_all[df_all['Month_Year'] == selected_month]
+            df_personal = df_filtered[df_filtered['Category'] != 'sponsored']
         
-        c1, c2, c3 = st.columns(3)
-        today = datetime.now()
-        weekly_sum = df_personal[df_personal['Date'] >= (today - timedelta(days=today.weekday()))]['Amount'].sum()
+            c1, c2, c3 = st.columns(3)
+            today = datetime.now()
+            weekly_sum = df_personal[df_personal['Date'] >= (today - timedelta(days=today.weekday()))]['Amount'].sum()
         
-        c1.metric(f"Weekly (Current)", f"₹{weekly_sum:,.2f}")
-        c2.metric(f"Total {selected_month}", f"₹{df_personal['Amount'].sum():,.2f}")
+            c1.metric(f"Weekly (Current)", f"₹{weekly_sum:,.2f}")
+            c2.metric(f"Total {selected_month}", f"₹{df_personal['Amount'].sum():,.2f}")
         
-        sponsored_sum = df_filtered[df_filtered['Category'] == 'sponsored']['Amount'].sum()
-        c3.metric("Sponsored Total", f"₹{sponsored_sum:,.2f}")
+            sponsored_sum = df_filtered[df_filtered['Category'] == 'sponsored']['Amount'].sum()
+            c3.metric("Sponsored Total", f"₹{sponsored_sum:,.2f}")
         
-        st.markdown("---")
-        st.subheader(f"Breakdown for {selected_month}")
+            st.markdown("---")
+            st.subheader(f"Breakdown for {selected_month}")
         
-        # Pie Chart automatically uses filtered data
-        if not df_personal.empty:
-            st.plotly_chart(px.pie(df_personal[df_personal['Amount'] > 0], 
-                                   values='Amount', names='Category', hole=0.5), width='stretch')
+            # Pie Chart automatically uses filtered data
+            if not df_personal.empty:
+                st.plotly_chart(px.pie(df_personal[df_personal['Amount'] > 0], 
+                                       values='Amount', names='Category', hole=0.5), width='stretch')
         
-        st.subheader(f"Log: {selected_month}")
-        edited_df = st.data_editor(
-            df_filtered, 
-            num_rows="dynamic", 
-            width='stretch',
-            hide_index=True,
-            key="spending_editor"
-        )
-        if st.button("Save Changes & Sync to Cloud"):
-            # Get the rows that aren't currently being edited (sponsored/other months)
-            # This prevents overwriting data from other months
-            df_others = df_all[~df_all.index.isin(df_filtered.index)]
-            final_df = pd.concat([edited_df, df_others], ignore_index=True)
+            st.subheader(f"Log: {selected_month}")
+            edited_df = st.data_editor(
+                df_filtered, 
+                num_rows="dynamic", 
+                width='stretch',
+                hide_index=True,
+                key="spending_editor"
+            )
+            if st.button("Save Changes & Sync to Cloud"):
+                # Get the rows that aren't currently being edited (sponsored/other months)
+                # This prevents overwriting data from other months
+                df_others = df_all[~df_all.index.isin(df_filtered.index)]
+                final_df = pd.concat([edited_df, df_others], ignore_index=True)
             
-            # Sync to Google Sheets
-            conn.update(worksheet="Expenses", data=final_df)
+                # Sync to Google Sheets
+                conn.update(worksheet="Expenses", data=final_df)
             
-            # Clear cache so the next view is fresh
-            st.cache_data.clear() 
+                # Clear cache so the next view is fresh
+                st.cache_data.clear() 
             
-            st.success("Cloud Updated!")
-            st.rerun()
+                st.success("Cloud Updated!")
+                st.rerun()
 
 # --- MAIN NAVIGATION ---
 st.sidebar.title("navigation")
