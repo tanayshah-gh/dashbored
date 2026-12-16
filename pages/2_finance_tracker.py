@@ -57,7 +57,136 @@ def show_notes_tab():
             st.cache_data.clear()
             st.rerun()
 
-# --- 3. THE SPENDING PAGE MODULE ---
+# --- 3. QUICK EXPENSE ENTRY ---
+EXPENSE_SHEET = "Expenses"
+EXPENSE_COLUMNS = ["Date", "Name", "Amount", "Category", "Comment"]
+QUICK_ADD_COUNT = 6
+
+
+def append_expense(row):
+    """Append a single row to the Expenses sheet instead of rewriting the whole sheet."""
+    try:
+        ws = conn.client._select_worksheet(worksheet=EXPENSE_SHEET)
+    except Exception:
+        ws = None
+
+    if ws is not None:
+        headers = [h for h in ws.row_values(1) if h] or EXPENSE_COLUMNS
+        ws.append_row([row.get(h, "") for h in headers], value_input_option="USER_ENTERED")
+    else:
+        # Fallback: the old full rewrite, in case the connection's internals change
+        df = conn.read(worksheet=EXPENSE_SHEET, ttl=0)
+        conn.update(worksheet=EXPENSE_SHEET, data=pd.concat([df, pd.DataFrame([row])], ignore_index=True))
+
+    st.cache_data.clear()
+    st.session_state.flash = f"Logged {row['Name'] or row['Category']}: ₹{row['Amount']:,.2f} ({row['Date']})"
+
+
+def selected_expense_date():
+    when = st.session_state.get("exp_when") or "Today"
+    today = datetime.now().date()
+    if when == "Yesterday":
+        return today - timedelta(days=1)
+    if when == "Pick date":
+        return st.session_state.get("exp_date_pick") or today
+    return today
+
+
+def autofill_from_history(df_all):
+    """When an item name you've used before is typed, fill in its last category (and amount, if blank)."""
+    name = (st.session_state.get("exp_name") or "").strip().lower()
+    if not name or df_all.empty:
+        return
+    matches = df_all[df_all["Name"].astype(str).str.strip().str.lower() == name]
+    if matches.empty:
+        return
+    last = matches.iloc[0]  # df_all is sorted newest first
+    if pd.notna(last["Category"]):
+        st.session_state.exp_cat = last["Category"]
+    if st.session_state.get("exp_amt") is None and pd.notna(last["Amount"]):
+        st.session_state.exp_amt = float(last["Amount"])
+
+
+def log_from_form():
+    name = (st.session_state.get("exp_name") or "").strip()
+    amount = st.session_state.get("exp_amt")
+    category = (st.session_state.get("exp_cat") or "").strip()
+    if amount is None or not category:
+        st.session_state.form_error = "Enter an amount and pick a category."
+        return
+    append_expense({
+        "Date": str(selected_expense_date()),
+        "Name": name,
+        "Amount": amount,
+        "Category": category.lower(),
+        "Comment": (st.session_state.get("exp_comment") or "").strip(),
+    })
+    # Clear the fields for the next entry; the date choice stays so you can backfill a day quickly
+    st.session_state.exp_name = ""
+    st.session_state.exp_amt = None
+    st.session_state.exp_cat = None
+    st.session_state.exp_comment = ""
+
+
+def log_quick_add(combos):
+    label = st.session_state.get("exp_quick")
+    st.session_state.exp_quick = None
+    if label not in combos:
+        return
+    name, amount, category = combos[label]
+    append_expense({
+        "Date": str(selected_expense_date()),
+        "Name": name,
+        "Amount": amount,
+        "Category": category,
+        "Comment": "",
+    })
+
+
+def frequent_expenses(df_all):
+    """Most-repeated name/amount/category combos, labelled for one-tap logging."""
+    if df_all.empty:
+        return {}
+    df = df_all.dropna(subset=["Name", "Amount", "Category"])
+    df = df[df["Name"].astype(str).str.strip() != ""]
+    counts = df.groupby(["Name", "Amount", "Category"]).size().sort_values(ascending=False)
+    counts = counts[counts >= 2].head(QUICK_ADD_COUNT)
+    return {f"{name} ₹{amount:g}": (name, float(amount), category) for (name, amount, category) in counts.index}
+
+
+def show_add_expense(df_all):
+    sb = st.sidebar
+    sb.markdown("---")
+    sb.subheader("Log New Expense/Income")
+
+    if "flash" in st.session_state:
+        st.toast(st.session_state.pop("flash"), icon="✅")
+
+    sb.segmented_control("Date", ["Today", "Yesterday", "Pick date"], default="Today", key="exp_when")
+    if st.session_state.get("exp_when") == "Pick date":
+        sb.date_input("Pick a date", value=datetime.now().date(), key="exp_date_pick", label_visibility="collapsed")
+
+    combos = frequent_expenses(df_all)
+    if combos:
+        sb.pills("Quick add (one tap logs it)", list(combos), key="exp_quick",
+                 on_change=log_quick_add, args=(combos,))
+
+    existing_cats = sorted(df_all["Category"].dropna().astype(str).unique().tolist()) if not df_all.empty else []
+
+    sb.text_input("Item Name", key="exp_name", placeholder="e.g. chai",
+                  on_change=autofill_from_history, args=(df_all,))
+    # Negative amounts are income
+    sb.number_input("Amount (₹)", value=None, step=10.0, key="exp_amt", placeholder="0")
+    sb.selectbox("Category", existing_cats, index=None, key="exp_cat", accept_new_options=True,
+                 placeholder="Pick or type a new one")
+    sb.text_input("Comment", key="exp_comment")
+
+    sb.button("Log Transaction", type="primary", use_container_width=True, on_click=log_from_form)
+    if "form_error" in st.session_state:
+        sb.error(st.session_state.pop("form_error"))
+
+
+# --- 4. THE SPENDING PAGE MODULE ---
 def show_spending_page():
     st.title("2026 spending")
     
@@ -71,58 +200,7 @@ def show_spending_page():
     df_all = load_spending_data()
 
     # Sidebar: Data Entry
-    st.sidebar.markdown("---")
-    st.sidebar.subheader("Log New Expense/Income")
-    with st.sidebar.form("expense_form", clear_on_submit=True):
-       
-        # --- START DATE NAVIGATION CONTROLS ---
-        # Initialize session state for date if it doesn't exist yet
-        if 'expense_date' not in st.session_state:
-            st.session_state.expense_date = datetime.now().date()
-
-        # Create two small columns for the navigation buttons
-        btn_col1, btn_col2 = st.sidebar.columns(2)
-        
-        # Note: forms require Form Buttons, but navigation needs to change state immediately.
-        # If regular buttons act weird inside the form, place this block right above st.sidebar.form instead!
-        if btn_col1.button("◀ Prev Day", use_container_width=True):
-            st.session_state.expense_date -= timedelta(days=1)
-            
-        if btn_col2.button("Next Day ▶", use_container_width=True):
-            st.session_state.expense_date += timedelta(days=1)
-
-        # The actual date input now binds directly to the session state variable
-        date_in = st.sidebar.date_input("Date", value=st.session_state.expense_date)
-        # --- END DATE NAVIGATION CONTROLS ---
-
-        name_in = st.text_input("Item Name")
-        # min_value=None allows for negative income values
-        amt_in = st.number_input("Amount (₹)", value=0.0, step=10.0, min_value=None)
-        
-        existing_cats = sorted(df_all['Category'].unique().tolist()) if not df_all.empty else []
-        cat_select = st.selectbox("Category", existing_cats + ["+ Add New Category"])
-        new_cat_name = st.text_input("New Category Name (if selected)")
-        comm_in = st.text_input("Comment")
-        
-        if st.form_submit_button("Log Transaction"):
-            final_cat = new_cat_name.strip().lower() if cat_select == "+ Add New Category" else cat_select
-            if final_cat:
-                new_row = pd.DataFrame([[str(date_in), name_in, amt_in, final_cat, comm_in]], 
-                                       columns=['Date', 'Name', 'Amount', 'Category', 'Comment'])
-                
-                # 1. Combine data
-                updated_df = pd.concat([df_all, new_row], ignore_index=True)
-                
-                # 2. THE FIX: Sort by Date to keep order consistent
-                updated_df['Date'] = pd.to_datetime(updated_df['Date'])
-                updated_df = updated_df.sort_values(by='Date', ascending=False)
-                
-                # 3. Sync to Cloud
-                conn.update(worksheet="Expenses", data=updated_df)
-                st.cache_data.clear()
-                
-                st.sidebar.success("Cloud Sync Successful!")
-                st.rerun()
+    show_add_expense(df_all)
 
     tab_dash, tab_notes = st.tabs(["Dashboard", "Notes"])
 
