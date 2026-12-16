@@ -82,6 +82,11 @@ def append_expense(row):
     st.session_state.flash = f"Logged {row['Name'] or row['Category']}: ₹{row['Amount']:,.2f} ({row['Date']})"
 
 
+def sheet_date(d):
+    """Format a date the way the sheet already stores them (M/D/YYYY, en_US locale)."""
+    return f"{d.month}/{d.day}/{d.year}"
+
+
 def selected_expense_date():
     when = st.session_state.get("exp_when") or "Today"
     today = datetime.now().date()
@@ -115,7 +120,7 @@ def log_from_form():
         st.session_state.form_error = "Enter an amount and pick a category."
         return
     append_expense({
-        "Date": str(selected_expense_date()),
+        "Date": sheet_date(selected_expense_date()),
         "Name": name,
         "Amount": amount,
         "Category": category.lower(),
@@ -135,7 +140,7 @@ def log_quick_add(combos):
         return
     name, amount, category = combos[label]
     append_expense({
-        "Date": str(selected_expense_date()),
+        "Date": sheet_date(selected_expense_date()),
         "Name": name,
         "Amount": amount,
         "Category": category,
@@ -193,7 +198,8 @@ def show_spending_page():
     # Define loader inside the page scope to avoid NameErrors
     def load_spending_data():
         df =  conn.read(worksheet="Expenses", ttl="1m")
-        df['Date'] = pd.to_datetime(df['Date']).dt.date
+        # format='mixed' copes with rows written in different date styles (e.g. 12/14/2026 and 2026-12-15)
+        df['Date'] = pd.to_datetime(df['Date'], format='mixed').dt.date
         df = df.sort_values(by='Date', ascending=False)
         return df
 
